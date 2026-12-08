@@ -161,6 +161,8 @@ class DrawingComparisonResult:
     suggested_prev_index: int | None = None
     suggested_prev_file: str | None = None
     candidate_matches: list[MatchCandidate] = field(default_factory=list)
+    ref_prev_index: int | None = None   # previous drawing shown for reference while the pair is not confirmed
+    ref_prev_file: str | None = None
 
 
 @lru_cache(maxsize=1)
@@ -1395,10 +1397,6 @@ def _pair_one_to_one(prev_docs: list[ExtractedTitleBlock], curr_docs: list[Extra
     return decisions
 
 
-def pair_batches_ml(prev_docs: list[ExtractedTitleBlock], curr_docs: list[ExtractedTitleBlock]) -> list[tuple[ExtractedTitleBlock, ExtractedTitleBlock | None, float, str]]:
-    return [(curr_docs[d.curr_index], prev_docs[d.prev_index] if (d.prev_index is not None and d.match_status == "AUTO_MATCHED") else None, d.confidence, d.method) for d in _pair_one_to_one(prev_docs, curr_docs)]
-
-
 def _parse_rev(val: str) -> tuple[str, int] | None:
     v = val.strip().upper()
     if not v:
@@ -1473,8 +1471,19 @@ def _compare_pair(
     suggested_prev_index: int | None = None,
     suggested_prev_file: str | None = None,
     candidate_matches: list[MatchCandidate] | None = None,
+    ref_prev: ExtractedTitleBlock | None = None,
+    ref_prev_index: int | None = None,
 ) -> DrawingComparisonResult:
     cands = candidate_matches or []
+    if prev is None and ref_prev is not None:
+        # Pair not confirmed: still show the exact content of the closest previous drawing next to the new one.
+        if curr.items and ref_prev.items:
+            diffs = _compare_items(ref_prev.items, curr.items)
+        else:
+            has_text = bool(curr.raw_lines or ref_prev.raw_lines)
+            diffs = [_compare_field(fn, ref_prev.fields.get(fn, "").strip(), curr.fields.get(fn, "").strip()) for fn in CANONICAL_FIELDS if ref_prev.fields.get(fn, "").strip() or curr.fields.get(fn, "").strip() or (has_text and fn in MANDATORY_FIELDS)]
+        red_c, green_c = sum(1 for d in diffs if not d.is_match), sum(1 for d in diffs if d.is_match)
+        return DrawingComparisonResult(curr.filename, None, curr.fields.get("Drawing No.") or curr.filename, curr.fields.get("Drawing Title") or "—", conf, method, "NEEDS_CONFIRMATION" if match_status == "NEEDS_CONFIRMATION" else "UNPAIRED", red_c, green_c, 65.0 if red_c else 35.0, diffs, [], None, curr, curr_index, None, match_status, suggested_prev_index, suggested_prev_file, cands, ref_prev_index, ref_prev.filename)
     if prev is None and curr.items:
         diffs = [
             FieldComparison(
@@ -1525,6 +1534,26 @@ def _sort_results(results: list[DrawingComparisonResult]) -> list[DrawingCompari
     return sorted(results, key=lambda r: (order.get(r.overall_status, 9), -r.red_count, r.curr_index))
 
 
+def _pick_reference(curr: ExtractedTitleBlock, prev_docs: list[ExtractedTitleBlock], claimed: set[int], preferred: list[int | None]) -> int | None:
+    """Previous drawing to display beside an unconfirmed new drawing: suggested one first, else the closest unused one."""
+    for j in preferred:
+        if j is not None and 0 <= j < len(prev_docs) and j not in claimed:
+            return j
+    free = [j for j in range(len(prev_docs)) if j not in claimed]
+    if not free:
+        return None
+
+    def closeness(j: int) -> float:
+        p = prev_docs[j]
+        return (
+            fuzz.ratio(_norm_code(p.fields.get("Drawing No.", "")), _norm_code(curr.fields.get("Drawing No.", "")))
+            + fuzz.token_sort_ratio(p.fields.get("Drawing Title", "").lower(), curr.fields.get("Drawing Title", "").lower())
+            + _filename_match_score(p.filename, curr.filename)
+        )
+
+    return max(free, key=closeness)
+
+
 def compute_missing_baselines(prev_docs: list[ExtractedTitleBlock], results: list[DrawingComparisonResult]) -> list[ExtractedTitleBlock]:
     claimed = {r.prev_index for r in results if r.prev_index is not None}
     return [prev_docs[j] for j in range(len(prev_docs)) if j not in claimed]
@@ -1535,7 +1564,6 @@ def apply_manual_match(
     prev_docs: list[ExtractedTitleBlock],
     curr_index: int,
     chosen_prev_index: int | None,
-    require_rev_increment: bool = False,
 ) -> tuple[list[DrawingComparisonResult], list[ExtractedTitleBlock]]:
     if chosen_prev_index is not None:
         if not (0 <= chosen_prev_index < len(prev_docs)):
@@ -1543,12 +1571,22 @@ def apply_manual_match(
         for r in results:
             if r.curr_index != curr_index and r.prev_index == chosen_prev_index:
                 raise ValueError(f"Baseline '{prev_docs[chosen_prev_index].filename}' is already paired with '{r.new_file}'.")
+    claimed = {r.prev_index for r in results if r.prev_index is not None and r.curr_index != curr_index}
+    if chosen_prev_index is not None:
+        claimed.add(chosen_prev_index)
+
+    def unconfirmed(r: DrawingComparisonResult, method: str, status: str, sug_idx: int | None, sug_file: str | None) -> DrawingComparisonResult:
+        ref = _pick_reference(r.curr_data, prev_docs, claimed, [r.ref_prev_index, sug_idx] + [c.prev_index for c in r.candidate_matches])
+        return _compare_pair(r.curr_data, None, r.pair_confidence if status == "NEEDS_CONFIRMATION" else 0.0, method, r.curr_index, None, status, sug_idx, sug_file, r.candidate_matches, prev_docs[ref] if ref is not None else None, ref)
+
     updated = []
     for r in results:
         if r.curr_index != curr_index:
-            updated.append(r)
+            # another drawing's reference may just have been taken by this confirmation: pick a new one for display
+            stale = r.prev_index is None and r.ref_prev_index is not None and r.ref_prev_index in claimed
+            updated.append(unconfirmed(r, r.pair_method, r.match_status, r.suggested_prev_index, r.suggested_prev_file) if stale else r)
         elif chosen_prev_index is None:
-            updated.append(_compare_pair(r.curr_data, None, 0.0, "Marked Unpaired by User", r.curr_index, None, "UNPAIRED", None, None, r.candidate_matches))
+            updated.append(unconfirmed(r, "Marked Unpaired by User", "UNPAIRED", None, None))
         else:
             p = prev_docs[chosen_prev_index]
             conf = next((c.confidence for c in r.candidate_matches if c.prev_index == chosen_prev_index), r.pair_confidence or 100.0)
@@ -1560,7 +1598,6 @@ def apply_manual_match(
 def run_batch_qa_detailed(
     prev_files: list[tuple[str, bytes]],
     curr_files: list[tuple[str, bytes]],
-    require_rev_increment: bool = False,
     progress_cb: Any = None,
 ) -> tuple[list[DrawingComparisonResult], list[ExtractedTitleBlock], list[ExtractedTitleBlock], list[ExtractedTitleBlock], float]:
     t0, total, done = time.perf_counter(), len(prev_files) + len(curr_files), 0
@@ -1574,20 +1611,18 @@ def run_batch_qa_detailed(
             curr_docs.append(res); done += 1
             if progress_cb: progress_cb(done, total, f"Extracted submission: {res.filename}")
 
+    decisions = _pair_one_to_one(prev_docs, curr_docs)
+    claimed = {d.prev_index for d in decisions if d.match_status == "AUTO_MATCHED" and d.prev_index is not None}
     results = []
-    for dec in _pair_one_to_one(prev_docs, curr_docs):
+    for dec in decisions:
         curr = curr_docs[dec.curr_index]
         p = prev_docs[dec.prev_index] if (dec.match_status == "AUTO_MATCHED" and dec.prev_index is not None) else None
         sp_idx = dec.prev_index if dec.prev_index is not None and dec.match_status in {"AUTO_MATCHED", "NEEDS_CONFIRMATION"} else None
         sp_file = prev_docs[sp_idx].filename if sp_idx is not None else None
-        results.append(_compare_pair(curr, p, dec.confidence, dec.method, dec.curr_index, dec.prev_index if p else None, dec.match_status, sp_idx, sp_file, dec.candidates))
+        ref = None if p else _pick_reference(curr, prev_docs, claimed, [sp_idx] + [c.prev_index for c in dec.candidates])
+        results.append(_compare_pair(curr, p, dec.confidence, dec.method, dec.curr_index, dec.prev_index if p else None, dec.match_status, sp_idx, sp_file, dec.candidates, prev_docs[ref] if ref is not None else None, ref))
     results = _sort_results(results)
     return results, compute_missing_baselines(prev_docs, results), prev_docs, curr_docs, round(time.perf_counter() - t0, 2)
-
-
-def run_batch_qa(prev_files: list[tuple[str, bytes]], curr_files: list[tuple[str, bytes]], require_rev_increment: bool = False, progress_cb: Any = None) -> tuple[list[DrawingComparisonResult], list[ExtractedTitleBlock], float]:
-    res, miss, _, _, elapsed = run_batch_qa_detailed(prev_files, curr_files, require_rev_increment=require_rev_increment, progress_cb=progress_cb)
-    return res, miss, elapsed
 
 
 if __name__ == "__main__":

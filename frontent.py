@@ -192,23 +192,28 @@ def render_batch_table(results: list[DrawingComparisonResult]) -> None:
 
 
 def render_field_diff_table(res: DrawingComparisonResult) -> None:
+    ref_note = (
+        f"The Previous column shows the exact title block content of **{res.ref_prev_file}** for reference — this pair is not confirmed."
+        if res.ref_prev_file
+        else "Fields below are shown as extracted only — no previous drawing is available to show."
+    )
     if res.overall_status == "NEEDS_CONFIRMATION":
         if "Drawing No. Differs" in res.pair_method or "Mismatch" in res.pair_method:
             st.error(
                 f"UNMATCHED Drawing No. for **{res.new_file}** (`{res.drawing_no}`): "
                 f"Suggested file **{res.suggested_prev_file or 'None'}** has a different Drawing No. ({res.pair_confidence}% — {res.pair_method}). "
-                "Confirm only if this is a drawing-number typo; otherwise mark Unpaired."
+                "Confirm only if this is a drawing-number typo; otherwise mark Unpaired. " + ref_note
             )
         else:
             st.info(
                 f"Manual confirmation required for **{res.new_file}** (`{res.drawing_no}`). "
                 f"Suggested baseline: **{res.suggested_prev_file or 'None'}** ({res.pair_confidence}% — {res.pair_method}). "
-                "Fields below are shown as extracted only until you confirm a 1-to-1 baseline match above."
+                + ref_note
             )
     elif res.overall_status == "UNPAIRED":
         st.error(
             f"UNMATCHED: No confident matching previous drawing was found for **{res.new_file}** (`{res.drawing_no}`) in the Baseline Set. "
-            "Fields below are shown as extracted only—not compared against a random drawing."
+            + ref_note
         )
     rows: list[str] = []
     unconfirmed = res.overall_status in {"UNPAIRED", "NEEDS_CONFIRMATION"}
@@ -256,7 +261,10 @@ def render_field_diff_table(res: DrawingComparisonResult) -> None:
             )
         )
     )
-    prev_label = res.prev_file or (f"Suggested: {res.suggested_prev_file}" if res.suggested_prev_file else "None (Unmatched)")
+    prev_label = res.prev_file or (
+        f"Suggested: {res.suggested_prev_file}" if res.suggested_prev_file
+        else (f"Reference only: {res.ref_prev_file}" if res.ref_prev_file else "None (Unmatched)")
+    )
     ext_method = getattr(res.curr_data, "extraction_method", "pypdf")
     st.markdown(
         '<div class="qa-card"><div class="qa-card-hdr">'
@@ -317,7 +325,6 @@ def render_correction_notice(res: DrawingComparisonResult) -> None:
 def render_manual_confirmation_panel(
     results: list[DrawingComparisonResult],
     prev_docs: list[ExtractedTitleBlock],
-    require_rev_increment: bool,
 ) -> None:
     pending = [r for r in results if r.overall_status == "NEEDS_CONFIRMATION"]
     unpaired = [r for r in results if r.overall_status == "UNPAIRED"]
@@ -384,7 +391,7 @@ def render_manual_confirmation_panel(
                     with b1:
                         if st.button("✓ Confirm", key=f"confirm_btn_{r.curr_index}_{r.new_file}", type="primary", use_container_width=True, disabled=(chosen_prev is None)):
                             try:
-                                new_res, new_missing = apply_manual_match(results, prev_docs, r.curr_index, chosen_prev, require_rev_increment)
+                                new_res, new_missing = apply_manual_match(results, prev_docs, r.curr_index, chosen_prev)
                                 st.session_state.qa_results = new_res
                                 st.session_state.missing_baselines = new_missing
                                 st.rerun()
@@ -392,7 +399,7 @@ def render_manual_confirmation_panel(
                                 st.error(str(exc))
                     with b2:
                         if st.button("✕ Unpair", key=f"unpair_btn_{r.curr_index}_{r.new_file}", use_container_width=True):
-                            new_res, new_missing = apply_manual_match(results, prev_docs, r.curr_index, None, require_rev_increment)
+                            new_res, new_missing = apply_manual_match(results, prev_docs, r.curr_index, None)
                             st.session_state.qa_results = new_res
                             st.session_state.missing_baselines = new_missing
                             st.rerun()
@@ -414,7 +421,7 @@ def render_manual_confirmation_panel(
                 with c3:
                     if st.button("Pair & Check", key=f"manual_unpaired_btn_{r.curr_index}_{r.new_file}", use_container_width=True, disabled=(chosen_prev is None)):
                         try:
-                            new_res, new_missing = apply_manual_match(results, prev_docs, r.curr_index, chosen_prev, require_rev_increment)
+                            new_res, new_missing = apply_manual_match(results, prev_docs, r.curr_index, chosen_prev)
                             st.session_state.qa_results = new_res
                             st.session_state.missing_baselines = new_missing
                             st.rerun()
@@ -435,13 +442,6 @@ def run_app() -> None:
     st.session_state.setdefault("missing_baselines", [])
     st.session_state.setdefault("last_elapsed", 0.0)
     st.session_state.setdefault("batch_run_id", 0)
-    st.session_state.setdefault("last_req_inc", False)
-    if st.session_state.qa_results and any(
-        d.category == "Stale Revision"
-        for r in st.session_state.qa_results
-        for d in getattr(r, "field_diffs", [])
-    ):
-        st.session_state.qa_results = None
 
     with st.sidebar:
         st.markdown(
@@ -451,7 +451,6 @@ def run_app() -> None:
             '<div style="font-size:0.77rem;color:#94A3B8;margin-top:0.2rem;">10–500 Drawing Batch QA</div></div>',
             unsafe_allow_html=True,
         )
-        require_rev_increment = False
         show_raw_lines = st.toggle("Show Full Title Block Line Scan", value=True)
         st.markdown("---")
         st.markdown(
@@ -496,14 +495,12 @@ def run_app() -> None:
             results, missing_baselines, prev_docs, _curr_docs, elapsed = run_batch_qa_detailed(
                 [(f.name, f.getvalue()) for f in prev_list],
                 [(f.name, f.getvalue()) for f in curr_list],
-                require_rev_increment=require_rev_increment,
                 progress_cb=lambda done, total, msg: prog.progress(min(1.0, done / max(total, 1)), text=f"{msg} ({done}/{total})"),
             )
             st.session_state.qa_results = results
             st.session_state.prev_docs = prev_docs
             st.session_state.missing_baselines = missing_baselines
             st.session_state.last_elapsed = elapsed
-            st.session_state.last_req_inc = require_rev_increment
             st.session_state.batch_run_id += 1
         except Exception as exc:
             st.error(f"Batch QA failed while processing uploaded drawings: {exc}")
@@ -552,7 +549,7 @@ def run_app() -> None:
     ]
     render_batch_table(filtered)
 
-    render_manual_confirmation_panel(results, st.session_state.prev_docs, st.session_state.last_req_inc)
+    render_manual_confirmation_panel(results, st.session_state.prev_docs)
 
     if st.session_state.missing_baselines:
         st.warning(f"Baseline sheets unused / missing from Current batch ({len(st.session_state.missing_baselines)}): " + ", ".join(m.filename for m in st.session_state.missing_baselines[:25]))
