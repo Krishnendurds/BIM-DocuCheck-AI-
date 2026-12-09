@@ -30,6 +30,9 @@ _ROLE_WORDS = {
     "client", "surveyor", "builder", "developer", "owner", "project", "manager", "principal", "lead", "design", "designer", "quantity",
     "acoustic", "geotechnical", "traffic", "planner", "certifier", "superintendent", "main", "and",
 }
+_REV_CODE_HDRS = {"rev", "revision", "no", "issue", "mark", "ver"}
+_REV_BODY_HDRS = {"date", "description", "details", "amendment", "amendments"}
+_GRAPHIC_LABEL = "Company logo / details"
 _SKIP_GRAPHIC_LABELS = {"key plan", "keyplan", "north", "north point", "location plan"}
 _NO_LABEL = "Text (no label)"
 
@@ -297,6 +300,60 @@ def _find_rev_table(near: list[_Unit], cells: list[tuple[float, float, float, fl
                     elif side == "down" and 0 <= c[1] - region[3] <= 0.006:
                         region[3], grown = c[3], True
         return row, cols, (region[0], region[1], region[2], region[3])
+    for row in _rows_of(near):  # header shares its text line with other title-block text: take the run of header words only
+        run: list[_Unit] = []
+        for u in row + [None]:  # type: ignore[list-item]
+            if u is not None and not u.text.endswith(":") and _norm_label(u.text) in _REV_HDR_WORDS:
+                run.append(u)
+                continue
+            names = {_norm_label(h.text) for h in run}
+            if len(run) >= 3 and names & _REV_CODE_HDRS and names & _REV_BODY_HDRS and (got := _rev_rows_by_text(run, near, cells)):
+                return got
+            run = []
+    return None
+
+
+def _rev_rows_by_text(hdr: list[_Unit], near: list[_Unit], cells: list[tuple[float, float, float, float]]) -> tuple[list[_Unit], list[tuple[float, float]], tuple[float, float, float, float]] | None:
+    """Revision rows found from the text itself: the lines stacked directly above (or below) the header.
+
+    Used when the grid cannot be trusted - faint row rules merge the header and its rows into one cell,
+    or the table grows upwards from a header at the bottom of a horizontal title strip.
+    """
+    hdr = sorted(hdr, key=lambda u: u.x0)
+    ids, hh = {id(u) for u in hdr}, max(u.y1 - u.y0 for u in hdr)
+    first, last = hdr[0], hdr[-1]
+    fc, lc = (cells[first.cell] if first.cell >= 0 else None), (cells[last.cell] if last.cell >= 0 else None)
+    x0 = fc[0] if fc and not (fc[0] <= last.xc <= fc[2]) and first.x0 - fc[0] <= 0.05 else first.x0 - 0.01
+    x1 = lc[2] if lc and not (lc[0] <= first.xc <= lc[2]) else last.x1 + 0.03
+    top, bot = min(u.y0 for u in hdr), max(u.y1 for u in hdr)
+    rows = _rows_of([u for u in near if id(u) not in ids and not u.text.endswith(":") and u.x0 >= x0 - 0.004 and u.x1 <= x1 + 0.004 and (u.yc < top or u.yc > bot)])
+    up: list[list[_Unit]] = []
+    edge = top
+    for r in sorted((r for r in rows if r[0].yc < top), key=lambda r: -r[0].yc):
+        if edge - max(u.y1 for u in r) > 2.5 * hh:
+            break
+        up.append(r)
+        edge = min(u.y0 for u in r)
+    down: list[list[_Unit]] = []
+    edge = bot
+    for r in sorted((r for r in rows if r[0].yc > bot), key=lambda r: r[0].yc):
+        if min(u.y0 for u in r) - edge > 2.5 * hh:
+            break
+        down.append(r)
+        edge = max(u.y1 for u in r)
+    pick = up if len(up) >= len(down) else down
+    if not pick:
+        return None
+    cols = [((x0 if k == 0 else (hdr[k - 1].x1 + u.x0) / 2), (x1 if k == len(hdr) - 1 else (u.x1 + hdr[k + 1].x0) / 2)) for k, u in enumerate(hdr)]
+    return hdr, cols, (x0, min(u.y0 for r in pick for u in r) - 0.0005, x1, max(u.y1 for r in pick for u in r) + 0.0005)
+
+
+def _date_key(text: str) -> tuple[int, int, int] | None:
+    if m := re.search(r"\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b", text):
+        return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if m := re.search(r"\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})\b", text):
+        yr = int(m.group(3))
+        return (yr + 2000 if yr < 100 else yr), int(m.group(2)), int(m.group(1))
     return None
 
 
@@ -317,9 +374,19 @@ def _extract_tb_items(pg: Any) -> tuple[list[TitleBlockItem], list[str], bool] |
         return any(c[0] - 0.012 <= u.xc <= c[2] + 0.012 and c[1] - 0.012 <= u.yc <= c[3] + 0.012 for c in (cells[i] for i in comp))
 
     rev = _find_rev_table([u for u in units if bbox[0] - 0.02 <= u.xc <= bbox[2] + 0.02 and bbox[1] - 0.03 <= u.yc <= bbox[3] + 0.03], cells)
+    rev_near = [u for u in units if bbox[0] - 0.02 <= u.xc <= bbox[2] + 0.02 and bbox[1] - 0.03 <= u.yc <= bbox[3] + 0.03]
+
+    def rev_rows_in(r: Any) -> list[_Unit]:
+        hid = {id(u) for u in r[0]}
+        return [u for u in units if id(u) not in hid and r[2][0] <= u.xc <= r[2][2] and r[2][1] <= u.yc <= r[2][3]]
+
+    if rev and not rev_rows_in(rev):  # the grid-based region holds no rows: look for them in the text around the header
+        hdr_only = [u for u in rev[0] if _norm_label(u.text) in _REV_HDR_WORDS]
+        if len(hdr_only) >= 3 and (alt := _rev_rows_by_text(hdr_only, rev_near, cells)):
+            rev = alt
     rev_hdr, rev_cols, rev_region = rev if rev else ([], [], (0.0, 0.0, 0.0, 0.0))
     rev_ids = {id(u) for u in rev_hdr}
-    rev_units = [u for u in units if rev and id(u) not in rev_ids and rev_region[0] <= u.xc <= rev_region[2] and rev_region[1] <= u.yc <= rev_region[3]]
+    rev_units = rev_rows_in(rev) if rev else []
     rev_ids |= {id(u) for u in rev_units}
 
     tb = [
@@ -415,7 +482,21 @@ def _extract_tb_items(pg: Any) -> tuple[list[TitleBlockItem], list[str], bool] |
                 zones.append((l, hit[1]))
     if rev and not rev_units and (hit := _ink_bbox(ink, rev_region)) and hit[0] >= 0.002:
         zones.append((None, (rev_region[0], hit[1][1], rev_region[2], hit[1][3])))
+    # boxes of the title block that hold only artwork (company logo with name / address drawn as outlines or an image)
+    bw_, bh_ = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    free_zones: list[tuple[float, float, float, float]] = []
+    for j, c in enumerate(cells):
+        cw_, ch_ = c[2] - c[0], c[3] - c[1]
+        if j in comp_set or cw_ > bw_ + 0.004 or ch_ > bh_ + 0.004 or cw_ * ch_ > 0.5 * bw_ * bh_ or cw_ < 0.02 or ch_ < 0.012:
+            continue
+        if any(c[0] <= u.xc <= c[2] and c[1] <= u.yc <= c[3] for u in units) or not any(_cells_touch(c, cells[i]) for i in comp):
+            continue
+        if rev and min(c[2], rev_region[2]) > max(c[0], rev_region[0]) and min(c[3], rev_region[3]) > max(c[1], rev_region[1]):
+            continue
+        if (hit := _ink_bbox(ink, c)) and hit[0] >= 0.01:
+            free_zones.append(hit[1])
     ocr_res = _ocr_regions(pg, [z for _, z in zones]) if zones else []
+    free_res = _ocr_regions(pg, free_zones) if free_zones else []  # own pass: must not disturb the reading of labelled logos
     graphics: dict[int, tuple[str, str]] = {}
     rev_ocr: tuple[str, list[dict[str, Any]]] | None = None
     for (l, z), (sig, words) in zip(zones, ocr_res):
@@ -455,6 +536,20 @@ def _extract_tb_items(pg: Any) -> tuple[list[TitleBlockItem], list[str], bool] |
                 entries.append((l.yc, l.x0, TitleBlockItem(name, "", "text", _canon_for_label(bare))))
     for row in _rows_of(orphans):
         entries.append((row[0].yc, row[0].x0, TitleBlockItem(_NO_LABEL, " ".join(u.text for u in row))))
+    for z, (sig, words) in zip(free_zones, free_res):
+        wrows: list[list[dict[str, Any]]] = []
+        for wd in sorted(words, key=lambda q: (q["yc"], q["x0"])):
+            if wrows and abs(wrows[-1][0]["yc"] - wd["yc"]) <= 0.004:
+                wrows[-1].append(wd)
+            else:
+                wrows.append([wd])
+        txt = " ".join(" ".join(w["text"] for w in sorted(r, key=lambda q: q["x0"])) for r in wrows).strip()
+        if len(re.findall(r"[A-Za-z]{3,}", txt)) < 3:  # a company block carries a readable name / address; bare artwork is not a field
+            continue
+        entries.append((z[1], z[0], TitleBlockItem(_GRAPHIC_LABEL, txt, "image", "", sig)))
+    for _, _, it in entries:
+        if it.canon == "Drawing No.":  # a number typed as two text runs ("...-0100-" + "ME001") is one number
+            it.value = re.sub(r"(?<=[A-Za-z0-9]-)\s+(?=[A-Za-z0-9])", "", it.value)
 
     if rev:
         names = [u.text.strip() for u in rev_hdr]
@@ -466,16 +561,33 @@ def _extract_tb_items(pg: Any) -> tuple[list[TitleBlockItem], list[str], bool] |
             return min(range(len(rev_cols)), key=lambda i: 0.0 if rev_cols[i][0] <= xc <= rev_cols[i][1] else min(abs(xc - rev_cols[i][0]), abs(xc - rev_cols[i][1])))
 
         rev_rows: list[tuple[float, str, str, str]] = []
+        rev_cells_by_y: dict[float, list[str]] = {}
         if rev_units:
             for row in _rows_of(rev_units):
                 cols_txt = [""] * len(rev_cols)
                 for u in row:
                     cols_txt[col_of(u.xc)] = (cols_txt[col_of(u.xc)] + " " + u.text).strip()
                 rev_rows.append((row[0].yc, fmt(cols_txt), "text", ""))
+                rev_cells_by_y[row[0].yc] = cols_txt
         elif rev_ocr:
             entries.append((rev_region[1], rev_region[0], TitleBlockItem("Revision table (" + " / ".join(names) + ")", "", "image", "", rev_ocr[0])))
-        for n, (yc, txt, kind, sig) in enumerate(sorted(rev_rows), 1):
-            entries.append((yc, rev_region[0], TitleBlockItem(f"Revision table – row {n}", txt, kind, "", sig)))
+        rev_rows.sort()
+        rev_cells = [rev_cells_by_y[yc] for yc, _, _, _ in rev_rows]
+        code_col = next((k for k, n in enumerate(names) if _norm_label(n) in _REV_CODE_HDRS), -1)
+        codes = [row_cols[code_col] if code_col >= 0 else "" for row_cols in rev_cells]
+        by_code = bool(codes) and all(re.fullmatch(r"[A-Za-z0-9]{1,4}(?:[.\-][A-Za-z0-9]{1,2})?", c) for c in codes) and len({c.upper() for c in codes}) == len(codes)
+        hdr_below = bool(rev_rows) and min(u.y0 for u in rev_hdr) >= rev_rows[-1][0]
+        # newest row: latest date; without dates the row farthest from a header that sits below the rows
+        dated = [(_date_key(txt), (-yc if hdr_below else yc), k) for k, (yc, txt, _, _) in enumerate(rev_rows)]
+        latest = max((d for d in dated if d[0]), default=None)
+        latest_k = latest[2] if latest else (0 if rev_rows else -1)
+        for n, (yc, txt, kind, sig) in enumerate(rev_rows, 1):
+            k = n - 1
+            cols_by_y = rev_cells_by_y[yc]
+            code = cols_by_y[code_col] if code_col >= 0 else ""
+            entries.append((yc, rev_region[0], TitleBlockItem(f"Revision table – Rev {code}" if by_code else f"Revision table – row {n}", txt, kind, "", sig, latest=(k == latest_k))))
+            if k == latest_k and by_code and not any(it.canon == "Rev" and it.value for _, _, it in entries):
+                entries.append((min(u.y0 for u in rev_hdr) - 0.0001 if not hdr_below else yc - 0.0001, rev_region[0] - 0.0001, TitleBlockItem("Current revision (latest row of revision table)", code, "text", "Rev")))
 
     entries.sort(key=lambda e: (round(e[0], 3), e[1]))
     items = [it for _, _, it in entries]
@@ -496,7 +608,7 @@ def _extract_tb_items(pg: Any) -> tuple[list[TitleBlockItem], list[str], bool] |
             seen[key] = seen.get(key, 0) + 1
             it.label = f"{_NO_LABEL} {seen[key]}" if counts[key] > 1 else it.label
     lines = [" ".join(u.text for u in row) for row in _rows_of(tb + rev_hdr + rev_units)]
-    return items, lines, bool(zones)
+    return items, lines, bool(zones) or any(it.label.startswith(_GRAPHIC_LABEL) for it in items)
 
 
 def _value_ok(canon: str, value: str) -> bool:
@@ -513,13 +625,18 @@ def _value_ok(canon: str, value: str) -> bool:
 
 def _fields_from_items(items: list[TitleBlockItem], filename: str) -> dict[str, str]:
     fields = {k: "" for k in CANONICAL_FIELDS}
-    for exact in (True, False):
+    def rank(it: TitleBlockItem) -> int:
+        bare = _norm_label(it.label.split(" – ")[-1].split(" (")[0])
+        if bare == _norm_label(it.canon):  # "DRAWING TITLE" beats a bare "TITLE" box (often the project name)
+            return 0
+        return 1 if any(bare == _norm_label(ph) for ph in FIELD_PROTOTYPES.get(it.canon, [])) else 2
+
+    for want in (0, 1, 2):
         for it in items:
-            bare = it.label.split(" – ")[-1].split(" (")[0]
-            exact_label = any(_norm_label(bare) == _norm_label(ph) for ph in FIELD_PROTOTYPES.get(it.canon, []))
-            if it.canon and not fields[it.canon] and it.value and exact_label == exact and _value_ok(it.canon, it.value):
+            if it.canon and not fields[it.canon] and it.value and rank(it) == want and _value_ok(it.canon, it.value):
                 fields[it.canon] = it.value
-    revs = [it.value for it in items if it.label.startswith("Revision table") and it.kind == "text"]
-    if revs and revs[0].count(" | ") >= 1 and any(ch.isdigit() for ch in revs[0]):
-        fields["Latest Revision Entry"] = revs[0]
+    revs = [it for it in items if it.label.startswith("Revision table") and it.kind == "text"]
+    newest = next((it.value for it in revs if it.latest), revs[0].value if revs else "")
+    if newest.count(" | ") >= 1 and any(ch.isdigit() for ch in newest):
+        fields["Latest Revision Entry"] = newest
     return fields

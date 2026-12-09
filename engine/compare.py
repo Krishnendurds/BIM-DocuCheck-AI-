@@ -35,7 +35,8 @@ def _compare_field(fn: str, pval: str, cval: str) -> FieldComparison:
             pr, cr = _parse_rev(pval), _parse_rev(cval)
             if pr and cr and pr[0] == cr[0] and cr[1] < pr[1]:
                 return FieldComparison(fn, pval, cval, False, "Mismatch", f"Revision regressed ({pval} -> {cval})", sim)
-        return FieldComparison(fn, pval or "—", cval, True, "Valid Increment", f"Updated ({pval} -> {cval})", sim)
+        # a different revision is a difference, never a match: only identical values are shown green
+        return FieldComparison(fn, pval or "—", cval, False, "Revision Changed", f"Revision changed ({pval or '—'} -> {cval})", sim)
     if pval.lower() == cval.lower() or (fn in {"Drawn", "Design", "Checked"} and not pval):
         return FieldComparison(fn, pval or "—", cval, True, "Match", "Exact match", 100.0)
     return FieldComparison(fn, pval or "—", cval, False, "Mismatch", f"Difference detected ({sim}% similarity)", sim)
@@ -54,6 +55,9 @@ def _compare_items(prev_items: list[Any], curr_items: list[Any]) -> list[FieldCo
     for it in curr_items:
         key, cval = it.label.lower(), _item_display(it)
         p = pmap.get(key)
+        if p is None and it.label.startswith("Revision table – Rev "):
+            diffs.append(FieldComparison(it.label, "— (Not in previous drawing)", cval or "— (Blank)", False, "New Revision", "Revision row added in the new drawing", 0.0))
+            continue
         if p is None:
             diffs.append(FieldComparison(it.label, "— (Not in previous drawing)", cval or "— (Blank)", False, "New Field", "Label not present in previous title block", 0.0))
             continue

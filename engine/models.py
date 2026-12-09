@@ -62,7 +62,7 @@ _STATUS_PHRASE_RE = re.compile(
 )
 _FILE_VALUE_RE = re.compile(r"(BIM\s*360://|\\\\|/|\.(?:rvt|dwg|dgn|dxf|pdf|nwd|ifc)\b)", re.I)
 MANDATORY_FIELDS = {"Drawing No.", "Drawing Title", "Rev"}
-_REV_TAG_RE = re.compile(r"(?:[\s._\-]+(?:rev|r|v|ver|issue|copy|new|prev|old|baseline|current|final|approved)[\s._\-]*[a-z0-9]{0,4}|\s*\(\d+\))$", re.I)
+_REV_TAG_RE = re.compile(r"(?:[\s._\-]+(?:rev|r|v|ver|issue|copy|new|prev|old|baseline|current|final|approved)[\s._\-]*[a-z0-9]{0,4}|\s*\((?:\d+|[a-z])\))$", re.I)
 _CANDIDATE_MIN_SCORE, _AUTO_MATCH_MIN_SCORE, _AMBIGUITY_MARGIN = 52.0, 78.0, 6.0
 
 
@@ -92,6 +92,7 @@ class TitleBlockItem:
     kind: str = "text"
     canon: str = ""
     sig: str = ""
+    latest: bool = False  # newest row of the revision table
 
 
 @dataclass

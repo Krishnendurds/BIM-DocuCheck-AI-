@@ -72,6 +72,10 @@ def _score_pair(prev: ExtractedTitleBlock, curr: ExtractedTitleBlock, tfidf_sim:
     if pc and cc:
         if pc == cc:
             return min(100.0, round(95.0 + 0.05 * (0.5 * f_sim + 0.5 * (t_sim if (pt and ct) else tfidf_sim)), 1)), "Exact Drawing No.", False
+        # one sheet shows only the short sheet number ("ME001"), the other the full number ("GE1-STR-...-0100-ME001")
+        short, full = sorted((prev.fields.get("Drawing No.", "").strip().upper(), curr.fields.get("Drawing No.", "").strip().upper()), key=len)
+        if len(_norm_code(short)) >= 3 and any(ch.isdigit() for ch in short) and full.endswith("-" + short) and f_sim >= 90.0:
+            return round(min(94.0, 80.0 + 0.14 * f_sim - proj_pen), 1), "Sheet No. Ends Drawing No. + Filename Match", False
         c_sim = fuzz.ratio(pc, cc)
         ext = (not pc[-1].isdigit() and cc.startswith(pc) and cc[len(pc):].isdigit()) or (not cc[-1].isdigit() and pc.startswith(cc) and pc[len(cc):].isdigit())
         if not ((t_sim >= 80.0 and f_sim >= 75.0) or (c_sim >= 80.0 and (t_sim >= 75.0 or f_sim >= 80.0)) or ext):
