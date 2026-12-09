@@ -38,7 +38,7 @@ REV_LINE_RE = re.compile(
 )
 REV_SPLIT_RE = re.compile(r"(?=\b(?:0?\d{1,2})\s+(?:ISSUED|FOR|PRELIMINARY|AS\s+BUILT)\b)")
 INLINE_LABEL_PATS = [
-    (fn, re.compile(rf"^{re.escape(ph)}[\s.:@\-]+(.+)$", re.I))
+    (fn, re.compile(rf"^{re.escape(ph)}(?!\s+[-–—]\s)[\s.:@\-]+(.+)$", re.I))  # "ARCHITECTURE - FOR COORDINATION" is a description, not label + value
     for fn, ph in sorted(
         [(f, p) for f, ps in FIELD_PROTOTYPES.items() for p in ps],
         key=lambda item: len(item[1]), reverse=True,
@@ -54,8 +54,12 @@ _LABEL_VOCAB = {
 _LABEL_SUFFIX_WORDS = {"name", "names", "no", "number", "num", "nr", "code", "ref"}
 _PROTOTYPE_PHRASES = {ph for ps in FIELD_PROTOTYPES.values() for ph in ps}
 _LABEL_FRAGMENTS = {"BY", "CHK", "DATE", "NO", "NO.", "REV", "DESCRIPTION", "SL.NO", "KEYPLAN", "KEY PLAN", "ZONE", "YES", "DESIGNER", "COLOR", "COLOUR", "LEGEND", "SYMBOL", "SYMBOLS", "NOTE", "NOTES"}
-_REV_INVALID_WORDS = {"A0", "A1", "A2", "A3", "A4", "BY", "CHK", "DATE", "REV", "NO", "PLAN", "NONE", "TITLE", "SCALE", "SHEET", "STATUS", "DRAWN", "DESIGN", "CHECKED"}
+_REV_INVALID_WORDS = {"A0", "A1", "A2", "A3", "A4", "BY", "CHK", "CHK'D", "CHKD", "APP", "APP'D", "APPD", "DATE", "REV", "NO", "PLAN", "NONE", "TITLE", "SCALE", "SHEET", "STATUS", "DRAWN", "DESIGN", "CHECKED"}
 _NOTE_SENTENCE_RE = re.compile(r"\b(tolerances?|shall\s+be|unless\s+noted|verify\s+on\s+site|all\s+dimensions|do\s+not\s+scale|refer\s+to)\b", re.I)
+_STATUS_PHRASE_RE = re.compile(
+    r"^(?:issued\s+)?for\s+(?:co-?ordination|construction|approval|review|information|tender|comment|comments|discussion|pricing|permit)|^not\s+for\s+construction",
+    re.I,
+)
 _FILE_VALUE_RE = re.compile(r"(BIM\s*360://|\\\\|/|\.(?:rvt|dwg|dgn|dxf|pdf|nwd|ifc)\b)", re.I)
 MANDATORY_FIELDS = {"Drawing No.", "Drawing Title", "Rev"}
 _REV_TAG_RE = re.compile(r"(?:[\s._\-]+(?:rev|r|v|ver|issue|copy|new|prev|old|baseline|current|final|approved)[\s._\-]*[a-z0-9]{0,4}|\s*\(\d+\))$", re.I)

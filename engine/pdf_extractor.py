@@ -29,6 +29,7 @@ from engine.models import (
     DRAWING_NO_RE,
     ExtractedTitleBlock,
     INLINE_LABEL_PATS,
+    MANDATORY_FIELDS,
     REV_LINE_RE,
     REV_SPLIT_RE,
     TextToken,
@@ -45,6 +46,7 @@ from engine.ocr_cv import (
     _render_pdf_to_bgr,
 )
 
+_NAME_FIELDS = {"Project", "Client", "Architect", "Contractors", "Drawing Title"}
 _CACHE: dict[tuple[str, str], ExtractedTitleBlock] = {}
 _LOCK = threading.Lock()
 
@@ -215,6 +217,9 @@ def _parse_title_block(
         if not tok.text.lower().startswith("bim 360://") and not classify_label_ml(tok.text):
             for fn, pat in INLINE_LABEL_PATS:
                 if not fields[fn] and (m := pat.match(tok.text.strip())):
+                    # A name field needs "Label: value"; "ARCHITECT SCOPE EDGE, REFER ..." is a drawing note that starts with the word
+                    if fn in _NAME_FIELDS and ":" not in tok.text.strip()[:m.start(1)]:
+                        continue
                     cand = _clean_field_value(fn, m.group(1))
                     if _is_valid_value(fn, cand):
                         fields[fn] = cand
@@ -263,6 +268,10 @@ def _parse_title_block(
     return fields, tb_lines, rev_rows
 
 
+def _mandatory_ok(fields: dict[str, str]) -> int:
+    return sum(1 for k in MANDATORY_FIELDS if _is_valid_value(k, fields.get(k, "")))
+
+
 def extract_drawing_cached(filename: str, file_bytes: bytes) -> ExtractedTitleBlock:
     file_bytes = file_bytes or b""
     fhash = sha256(file_bytes).hexdigest()[:16]
@@ -271,6 +280,7 @@ def extract_drawing_cached(filename: str, file_bytes: bytes) -> ExtractedTitleBl
             return _CACHE[(filename, fhash)]
 
     t0, warnings, extraction_method = time.perf_counter(), [], "pypdf + OpenCV Grid"
+    cell_res: ExtractedTitleBlock | None = None
     try:
         import pymupdf  # type: ignore
         with pymupdf.open(stream=file_bytes, filetype="pdf") as doc:
@@ -283,9 +293,11 @@ def extract_drawing_cached(filename: str, file_bytes: bytes) -> ExtractedTitleBl
                     filename, fhash, len(doc), fields, tb_lines, rev_rows, " | ".join(tb_lines), round((time.perf_counter() - t0) * 1000, 1), [],
                     extraction_method="Title Block Cell Reader" + (" + Logo OCR" if used_ocr else ""), items=items,
                 )
-                with _LOCK:
-                    _CACHE[(filename, fhash)] = res
-                return res
+                cell_res = res
+                if all(fields[k].strip() for k in MANDATORY_FIELDS):
+                    with _LOCK:
+                        _CACHE[(filename, fhash)] = res
+                    return res
     except Exception:
         pass
     try:
@@ -343,6 +355,9 @@ def extract_drawing_cached(filename: str, file_bytes: bytes) -> ExtractedTitleBl
         warnings.append(f"PDF parse error: {exc}")
 
     res = ExtractedTitleBlock(filename, fhash, page_count, fields, tb_lines, rev_rows, " | ".join(tb_lines), round((time.perf_counter() - t0) * 1000, 1), warnings, extraction_method=extraction_method)
+    # The cell reader missed a mandatory field: keep its reading unless the text parser finds all of them.
+    if cell_res is not None and _mandatory_ok(fields) < len(MANDATORY_FIELDS):
+        res = cell_res
     with _LOCK:
         _CACHE[(filename, fhash)] = res
     return res

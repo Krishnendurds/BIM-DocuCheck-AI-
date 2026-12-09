@@ -9,12 +9,14 @@ from typing import Any
 import cv2
 import numpy as np
 
-from engine.labels import _canon_for_label, _norm_label
+from engine.labels import _canon_for_label, _is_label_text, _norm_label
 from engine.models import (
     CANONICAL_FIELDS,
     FIELD_PROTOTYPES,
     TitleBlockItem,
+    _NOTE_SENTENCE_RE,
     _PROTOTYPE_PHRASES,
+    _STATUS_PHRASE_RE,
 )
 from engine.ocr_cv import _ocr_bgr_words
 
@@ -82,7 +84,12 @@ def _page_units(pg: Any) -> list[_Unit]:
                     flush()
                 group.append((r, sp["text"], float(sp["size"])))
             flush()
-    return [u for vx, vy, u in raw if vx > 0.97 and abs(vy) < 0.25]  # horizontal text only (skips north-arrow letters etc.)
+    out: list[_Unit] = []
+    for vx, vy, u in raw:
+        if vx > 0.97 and abs(vy) < 0.25:  # horizontal text only (skips north-arrow letters etc.)
+            if not any(o.text == u.text and abs(o.x0 - u.x0) <= 0.0015 and abs(o.y0 - u.y0) <= 0.0015 for o in out):  # text drawn twice counts once
+                out.append(u)
+    return out
 
 
 def _render_page_bgr(pg: Any, width: int = 2800) -> np.ndarray:
@@ -159,7 +166,7 @@ def _find_title_block(units: list[_Unit], cells: list[tuple[float, float, float,
             best = (score, comp)
     if best is None:
         return None
-    comp = best[1]
+    comp = _strip_column(units, cells, best[1])
     grew = True
     while grew:
         grew = False
@@ -171,6 +178,32 @@ def _find_title_block(units: list[_Unit], cells: list[tuple[float, float, float,
                 comp.append(j)
                 grew = True
     return comp, (min(cells[i][0] for i in comp), min(cells[i][1] for i in comp), max(cells[i][2] for i in comp), max(cells[i][3] for i in comp))
+
+
+def _strip_column(units: list[_Unit], cells: list[tuple[float, float, float, float]], comp: list[int]) -> list[int]:
+    """Drop neighbouring tables (reference drawings / models, RFI lists, legends) that touch a title strip.
+
+    When one column of cells already carries the title-block labels, cells outside that column are not title block.
+    """
+    def canons_of(ids: set[int]) -> set[str]:
+        return {c for u in units if u.cell in ids and len(u.text) <= 40 and (c := _canon_for_label(u.text))}
+
+    all_canons = canons_of(set(comp))
+    best: tuple[int, list[int]] | None = None
+    for a in comp:
+        if not ({"Drawing No.", "Drawing Title"} & canons_of({a})):
+            continue
+        x0, x1 = cells[a][0], cells[a][2]
+        col = [i for i in comp if cells[i][0] >= x0 - 0.004 and cells[i][2] <= x1 + 0.004]
+        n = len(canons_of(set(col)))
+        if best is None or n > best[0]:
+            best = (n, col)
+    if best is None or len(best[1]) == len(comp):
+        return comp
+    col_canons = canons_of(set(best[1]))
+    if len(col_canons) >= 4 and {"Drawing No.", "Drawing Title"} <= col_canons and len(all_canons - col_canons) <= 1:
+        return best[1]
+    return comp
 
 
 def _ink_bbox(ink: np.ndarray, zone: tuple[float, float, float, float], shrink: int = 4) -> tuple[float, tuple[float, float, float, float]] | None:
@@ -232,6 +265,15 @@ def _find_rev_table(near: list[_Unit], cells: list[tuple[float, float, float, fl
         hdr = [u for u in row if _norm_label(u.text) in _REV_HDR_WORDS]
         if len(hdr) < 3 or len(hdr) < 0.6 * len(row):
             continue
+        if row[0].cell >= 0 and all(u.cell == row[0].cell for u in row):
+            c = cells[row[0].cell]
+            rest = [u for u in near if u.cell == row[0].cell and all(u is not h for h in row)]
+            above, below = [u for u in rest if u.yc < row[0].y0], [u for u in rest if u.yc > row[0].y1]
+            if len(above) + len(below) >= 3:  # header and rows share one undivided cell: columns come from the header positions
+                cols = [(u.x0 - 0.004, (row[k + 1].x0 - 0.004) if k + 1 < len(row) else c[2]) for k, u in enumerate(row)]
+                top = min(row[0].y0, min(u.y0 for u in row))
+                bot = max(u.y1 for u in row)
+                return row, cols, ((c[0], c[1], c[2], top) if len(above) >= len(below) else (c[0], bot, c[2], c[3]))
         sides: dict[str, list[tuple[float, float, float, float] | None]] = {"up": [], "down": []}
         for u in row:
             up = [c for c in cells if c[0] - 0.003 <= u.xc <= c[2] + 0.003 and -0.002 <= u.y0 - c[3] <= 0.014]
@@ -310,7 +352,7 @@ def _extract_tb_items(pg: Any) -> tuple[list[TitleBlockItem], list[str], bool] |
         return _ink_bbox(ink, (u.x1 + 0.002, max(c[1], u.y0 - hgt), c[2], min(c[3], u.y1 + hgt)), shrink=2) is not None
 
     for cid, group in by_cell.items():
-        group.sort(key=lambda u: (round(u.yc, 3), u.x0))
+        group[:] = [u for r in _rows_of(group) for u in r]  # reading order: units on one text line go left to right
         for k, u in enumerate(group):
             small, words = u.size <= label_size * 1.15, re.findall(r"[a-z0-9]+", u.text.lower())
             if not words or len(u.text) > 44:
@@ -337,8 +379,8 @@ def _extract_tb_items(pg: Any) -> tuple[list[TitleBlockItem], list[str], bool] |
             continue
         cand = [l for l in labels if v.cell >= 0 and l.cell == v.cell and l.y0 <= v.y0 + 0.002]
         if not cand:
-            cx0 = cells[v.cell][0] if v.cell >= 0 else v.x0 - 0.03
-            cand = [l for l in labels if l.cell != v.cell and l.y1 <= v.y0 + 0.002 and v.y0 - l.y1 <= 0.02 and l.x0 >= cx0 - tol_x and not any(o.cell == l.cell and l.cell >= 0 and not o.is_label for o in tb)]
+            cx0, cx1 = (cells[v.cell][0], cells[v.cell][2]) if v.cell >= 0 else (v.x0 - 0.03, v.x1 + 0.03)
+            cand = [l for l in labels if l.cell != v.cell and l.y1 <= v.y0 + 0.002 and v.y0 - l.y1 <= 0.02 and l.x0 >= cx0 - tol_x and l.x0 <= cx1 + tol_x and not any(o.cell == l.cell and l.cell >= 0 and not o.is_label for o in tb)]
         if not cand:
             cand = [l for l in labels if l.cell != v.cell and abs(l.yc - v.yc) <= 0.004 and 0 <= v.x0 - l.x1 <= 0.05 and not values[id(l)] and not any(o.cell == l.cell and l.cell >= 0 and not o.is_label for o in tb)]
         if not cand:
@@ -365,6 +407,12 @@ def _extract_tb_items(pg: Any) -> tuple[list[TitleBlockItem], list[str], bool] |
             zone = c
         if (hit := _ink_bbox(ink, zone, shrink=2 if zone is not c else 4)) and hit[0] >= 0.004:
             zones.append((l, hit[1]))
+        elif zone is c and len(by_cell[l.cell]) == 1 and (c[3] - c[1]) <= 3 * (l.y1 - l.y0):
+            # the label fills its own shallow cell: its logo sits in the empty space directly below, down to the next text
+            nxt = [u.y0 for u in tb if u is not l and u.y0 >= c[3] and u.x1 >= c[0] and u.x0 <= c[2]]
+            below = (c[0], c[3], c[2], min(min(nxt, default=c[3] + 0.08) - 0.002, c[3] + 0.08))
+            if below[3] - below[1] >= 0.01 and (hit := _ink_bbox(ink, below, shrink=2)) and hit[0] >= 0.004:
+                zones.append((l, hit[1]))
     if rev and not rev_units and (hit := _ink_bbox(ink, rev_region)) and hit[0] >= 0.002:
         zones.append((None, (rev_region[0], hit[1][1], rev_region[2], hit[1][3])))
     ocr_res = _ocr_regions(pg, [z for _, z in zones]) if zones else []
@@ -381,7 +429,13 @@ def _extract_tb_items(pg: Any) -> tuple[list[TitleBlockItem], list[str], bool] |
             else:
                 rows.append([wd])
         small_zone = (z[3] - z[1]) <= 0.05 and _norm_label(l.text) not in _SKIP_GRAPHIC_LABELS
-        logo_words = [t for w in (rows[0] if rows else []) if (t := re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9.&+]+$", "", w["text"]))]
+        logo_words: list[str] = []
+        for n, r in enumerate(rows):
+            toks = [t for w in r if (t := re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9.&+]+$", "", w["text"]))]
+            # further lines belong to the name only while they stay plain capitalised words (no addresses, phones, taglines)
+            if n and not (toks and len(logo_words) + len(toks) <= 6 and all(re.fullmatch(r"[A-Z][A-Z&]+", t) for t in logo_words + toks)):
+                break
+            logo_words += toks
         graphics[id(l)] = (sig, " ".join(logo_words) if small_zone else "")
 
     entries: list[tuple[float, float, TitleBlockItem]] = []
@@ -430,11 +484,12 @@ def _extract_tb_items(pg: Any) -> tuple[list[TitleBlockItem], list[str], bool] |
     for it in items:
         counts[it.label.lower()] = counts.get(it.label.lower(), 0) + 1
     seen: dict[str, int] = {}
+    orig = {id(it): it.label.lower() for it in items}  # labels are renamed in this loop; count on the originals
     for it in items:
-        key = it.label.lower()
+        key = orig[id(it)]
         if counts[key] > 1 and it.label != _NO_LABEL:
             y, x = pos[id(it)]
-            lefts = [o for o in items if o is not it and abs(pos[id(o)][0] - y) <= 0.004 and pos[id(o)][1] < x and counts[o.label.lower()] == 1]
+            lefts = [o for o in items if o is not it and abs(pos[id(o)][0] - y) <= 0.004 and pos[id(o)][1] < x and counts[orig[id(o)]] == 1]
             seen[key] = seen.get(key, 0) + 1
             it.label = f"{it.label} ({max(lefts, key=lambda o: pos[id(o)][1]).label})" if lefts else f"{it.label} ({seen[key]})"
         elif it.label == _NO_LABEL:
@@ -444,14 +499,27 @@ def _extract_tb_items(pg: Any) -> tuple[list[TitleBlockItem], list[str], bool] |
     return items, lines, bool(zones)
 
 
+def _value_ok(canon: str, value: str) -> bool:
+    """Reject text that clearly cannot be a field value: general notes, issue-status phrases used as a party name, bare labels."""
+    v = value.strip()
+    if not v or _is_label_text(v) or re.match(r"^\d+\.\s+\D", v) or _NOTE_SENTENCE_RE.search(v) or re.match(r"^NOTES?", v, re.I):
+        return False
+    if canon == "Date":
+        return any(ch.isdigit() for ch in v)
+    if canon in {"Project", "Client", "Architect", "Contractors"} and _STATUS_PHRASE_RE.search(v):
+        return False
+    return True
+
+
 def _fields_from_items(items: list[TitleBlockItem], filename: str) -> dict[str, str]:
     fields = {k: "" for k in CANONICAL_FIELDS}
     for exact in (True, False):
         for it in items:
             bare = it.label.split(" – ")[-1].split(" (")[0]
-            if it.canon and not fields[it.canon] and it.value and (_norm_label(bare) in FIELD_PROTOTYPES[it.canon]) == exact:
+            exact_label = any(_norm_label(bare) == _norm_label(ph) for ph in FIELD_PROTOTYPES.get(it.canon, []))
+            if it.canon and not fields[it.canon] and it.value and exact_label == exact and _value_ok(it.canon, it.value):
                 fields[it.canon] = it.value
     revs = [it.value for it in items if it.label.startswith("Revision table") and it.kind == "text"]
-    if revs:
+    if revs and revs[0].count(" | ") >= 1 and any(ch.isdigit() for ch in revs[0]):
         fields["Latest Revision Entry"] = revs[0]
     return fields

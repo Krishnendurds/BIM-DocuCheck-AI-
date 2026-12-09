@@ -22,6 +22,7 @@ from engine.models import (
     _NOTE_SENTENCE_RE,
     _PROTOTYPE_PHRASES,
     _REV_INVALID_WORDS,
+    _STATUS_PHRASE_RE,
 )
 
 
@@ -78,6 +79,8 @@ def _is_valid_value(field_name: str, val: str) -> bool:
         return bool(_FILE_VALUE_RE.search(v)) and len(v) <= 180
     if field_name == "Date":
         return any(ch.isdigit() for ch in v) and len(v) <= 24
+    if field_name in {"Project", "Client", "Architect", "Contractors"} and _STATUS_PHRASE_RE.search(v):
+        return False  # "FOR COORDINATION", "ISSUED FOR CONSTRUCTION" ... is an issue status, never a party name
     if field_name in {"Project", "Client", "Architect", "Contractors", "Drawing Title"}:
         if v.endswith(".") and any(w.islower() for w in v.split()):
             return False
@@ -151,11 +154,11 @@ def _canon_for_label(label: str) -> str:
     """Strict label -> canonical field mapping (exact phrase, or a multi-word phrase at the end of the label)."""
     n = _norm_label(label)
     for fn, phrases in FIELD_PROTOTYPES.items():
-        if n in phrases:
+        if n in phrases or any(n == _norm_label(ph) for ph in phrases):
             return fn
     best = ("", 0)
     for fn, phrases in FIELD_PROTOTYPES.items():
-        for ph in phrases:
+        for ph in map(_norm_label, phrases):
             if " " in ph and n.endswith(" " + ph) and len(ph) > best[1]:
                 best = (fn, len(ph))
     return best[0]
