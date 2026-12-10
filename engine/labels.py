@@ -39,6 +39,8 @@ def classify_label_ml(text: str, threshold: float = 0.65) -> str | None:
     cleaned = re.sub(r"[:@.\-]+$", "", raw.lower())
     if not cleaned or len(cleaned) > 36 or _IGNORED_HEADER_RE.search(cleaned):
         return None
+    if cleaned == "description":  # revision table column header, not the drawing title label
+        return None
     words = re.findall(r"[a-z0-9]+", cleaned)
     if not words or (not raw.endswith(":") and any(w not in _LABEL_VOCAB for w in words)):
         return None

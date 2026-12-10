@@ -41,8 +41,10 @@ from engine.ocr_cv import (
     _cluster_ocr_words,
     _detect_tb_boxes,
     _enhance_bgr_for_ocr,
+    _fix_ocr_code,
     _hybrid_enrich_title_block,
     _ocr_bgr_words,
+    _read_short_cell_values,
     _render_pdf_to_bgr,
 )
 
@@ -319,6 +321,10 @@ def extract_drawing_cached(filename: str, file_bytes: bytes) -> ExtractedTitleBl
                 else:
                     ocr_toks = []
                 if ocr_toks:
+                    # short values standing alone in a cell ("K1" under REVISION) are skipped by whole-page OCR
+                    ocr_toks += _read_short_cell_values(bgr, boxes, ocr_toks) if boxes else []
+                    for t in ocr_toks:
+                        t.text = _fix_ocr_code(t.text)
                     tokens = ocr_toks
                     extraction_method = "OpenCV + WinRT OCR" if os.name == "nt" else "OpenCV + Tesseract OCR"
                 elif plain_text.strip():
